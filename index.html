@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>너에게</title>
+<meta property="og:title" content="너에게 보내는 그림">
+<meta property="og:description" content="곁눈으로만 볼 수 있어요.">
+<link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=Gowun+Dodum&family=Nanum+Pen+Script&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#e9e1dc;--mute:#8a7f7b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:var(--ink);font:16px/1.6 "Gowun Dodum",system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#view{position:fixed;inset:0;width:100vw;height:100dvh;display:block;touch-action:none}
+#status{position:fixed;left:0;right:0;bottom:calc(16px + env(safe-area-inset-bottom));text-align:center;font-size:14px;color:var(--mute);pointer-events:none;transition:opacity 1.2s}
+#gate{position:fixed;inset:0;display:grid;place-items:center;padding:24px;background:#000;z-index:5;transition:opacity 1.2s}
+#gate .card{max-width:330px;text-align:center}
+#gate h1{font:400 28px/1.3 "Gowun Batang",serif;margin:0 0 14px}
+#gate p{margin:0 0 22px;color:var(--mute);font-size:15px}
+#gate button{font:inherit;font-size:16px;min-height:48px;padding:0 26px;border-radius:999px;border:1px solid #3a3533;background:transparent;color:var(--ink);cursor:pointer;margin:4px}
+#gate button.alt{font-size:14px;min-height:40px;color:var(--mute);border-color:#2a2624}
+#gate small{display:block;margin-top:14px;color:var(--mute);font-size:13px}
+#gate.off{opacity:0;pointer-events:none}
+#devpanel{position:fixed;top:calc(10px + env(safe-area-inset-top));right:10px;width:190px;padding:8px;border-radius:8px;background:rgba(30,30,30,.75);font:12px/1.5 ui-monospace,monospace;z-index:6}
+#devpanel video{width:100%;transform:scaleX(-1);border-radius:4px;display:block;margin-bottom:6px}
+#devpanel button,#devpanel label{font:inherit;display:block;width:100%;margin-top:6px;padding:6px;border-radius:6px;border:1px solid #555;background:#222;color:#eee;text-align:center;cursor:pointer}
+#devpanel input{display:none}
+#dbgTxt{white-space:pre-line}
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="주변시로만 보이는 그림"></canvas>
+<div id="status"></div>
+
+<div id="gate">
+  <div class="card">
+    <h1>너에게 보낸 그림</h1>
+    <p>이 그림은 똑바로 보면 보이지 않아요.<br>곁눈으로만 볼 수 있어요.<br><br>네 눈의 움직임을 알기 위해 카메라를 써요. 영상은 이 폰 안에서만 쓰이고 어디에도 저장하거나 보내지 않아요.</p>
+    <button id="open">열어보기</button>
+    <div id="altWrap" hidden><button class="alt" id="pointerMode">카메라 없이 손가락·마우스로 보기</button></div>
+    <small id="gateMsg"></small>
+  </div>
+</div>
+
+<div id="devpanel" hidden>
+  <video id="cam" playsinline muted></video>
+  <div id="dbgTxt">-</div>
+  <label>테스트 그림 바꾸기<input type="file" id="file" accept="image/*"></label>
+  <button id="recal">시선 기준 다시 잡기</button>
+</div>
+
+<script type="module">
+const DEBUG=location.hash==='#debug';
+const view=document.getElementById('view'),vx=view.getContext('2d');
+const src=document.createElement('canvas'),sx=src.getContext('2d');
+const video=document.getElementById('cam'),statusEl=document.getElementById('status');
+const gate=document.getElementById('gate'),gateMsg=document.getElementById('gateMsg');
+const dbgTxt=document.getElementById('dbgTxt');
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v));
+
+/* ---------- tuning ---------- */
+const T={
+  ring:.26,      // how far from the gaze point light gathers (fraction of the short screen side)
+  ringW:.13,     // width of that ring
+  holeCam:1.24,  // radius of the dark circle around the gaze (fraction of the short screen side)
+  holePtr:1.0,   // same, for finger/mouse
+  // blur rings around the dark circle: [how blurry (bigger = blurrier), how far out (x circle radius)]
+  blur:[[6,1.9],[14,1.5],[30,1.15]],
+  core:.35,      // fully black part of the circle (0..1 of the radius); the rest fades out
+  reveal:2.4,    // how fast moving eyes lift the dark
+  decay:.07,     // dark returns even while moving
+  decayStill:.4, // extra dark when the eyes stop
+  fovEat:2.5,    // how fast the spot you stare at goes dark again
+};
+
+/* ---------- picture ---------- */
+let W=1200,H=800;
+function size(w,h){W=w;H=h;src.width=w;src.height=h}
+function useImage(im){const s=Math.min(1,1400/Math.max(im.width,im.height));size(Math.round(im.width*s),Math.round(im.height*s));sx.drawImage(im,0,0,W,H);resetMask()}
+function loadImg(url){return new Promise((ok,no)=>{const im=new Image();im.onload=()=>ok(im);im.onerror=no;im.src=url})}
+function drawDefault(){
+  size(1200,800);const g=sx;
+  const sky=g.createLinearGradient(0,0,0,H);sky.addColorStop(0,'#f6c9b4');sky.addColorStop(.55,'#e98f93');sky.addColorStop(1,'#7d4a6e');
+  g.fillStyle=sky;g.fillRect(0,0,W,H);
+  const sun=g.createRadialGradient(820,330,10,820,330,220);sun.addColorStop(0,'#fff4d6');sun.addColorStop(.35,'rgba(255,226,180,.9)');sun.addColorStop(1,'rgba(255,200,170,0)');
+  g.fillStyle=sun;g.fillRect(0,0,W,H);g.fillStyle='#fff2dc';g.beginPath();g.arc(820,330,70,0,7);g.fill();
+  let seed=7;const r=()=>(seed=(seed*16807)%2147483647)/2147483647;
+  for(let i=0;i<70;i++){g.fillStyle=`rgba(255,250,240,${.25+r()*.5})`;g.beginPath();g.arc(r()*W,r()*H*.5,1+r()*2.2,0,7);g.fill()}
+  [['#b75a74',560,.004,60],['#8c3f66',620,.006,48],['#5a2c55',690,.009,36]].forEach(([c,b,f,a],k)=>{g.fillStyle=c;g.beginPath();g.moveTo(0,H);for(let x=0;x<=W;x+=10)g.lineTo(x,b+Math.sin(x*f+k*2)*a+Math.sin(x*f*2.7)*a*.3);g.lineTo(W,H);g.fill()});
+  g.fillStyle='#2e1630';[[330,604],[362,600]].forEach(([x,y])=>{g.beginPath();g.arc(x,y-46,11,0,7);g.fill();g.beginPath();g.moveTo(x-13,y);g.quadraticCurveTo(x,y-58,x+13,y);g.fill()});
+  g.fillStyle='#fff6ec';g.font='88px "Nanum Pen Script",cursive';g.fillText('네가 보고 싶었어',90,190);
+  g.font='44px "Nanum Pen Script",cursive';g.fillStyle='rgba(255,246,236,.85)';g.fillText('— 12월, 나',100,250);
+  resetMask();
+}
+async function initPicture(){
+  try{useImage(await loadImg('art.jpg'))}catch(e){try{await document.fonts.load('88px "Nanum Pen Script"')}catch(_){}drawDefault()}
+}
+
+/* ---------- screen layout: picture fitted inside the screen ---------- */
+let SW=0,SH=0,dpr=1,fit={x:0,y:0,w:0,h:0};
+function layout(){
+  dpr=Math.min(2,window.devicePixelRatio||1);SW=innerWidth;SH=innerHeight;
+  view.width=Math.round(SW*dpr);view.height=Math.round(SH*dpr);
+  const s=Math.min(SW/W,SH/H);fit={w:W*s,h:H*s,x:(SW-W*s)/2,y:(SH-H*s)/2};
+  buildBlurs();
+}
+// blurred copies of the screen, made by shrinking and enlarging (works on every phone browser)
+let blurs=[];const tmp=document.createElement('canvas'),tx=tmp.getContext('2d');
+function buildBlurs(){
+  tmp.width=SW;tmp.height=SH;
+  blurs=T.blur.map(([f,reach])=>{
+    const sm=document.createElement('canvas'),sc=sm.getContext('2d');
+    sm.width=Math.max(2,Math.round(SW/f));sm.height=Math.max(2,Math.round(SH/f));
+    sc.fillStyle='#000';sc.fillRect(0,0,sm.width,sm.height);
+    sc.imageSmoothingQuality='high';sc.drawImage(src,fit.x/f,fit.y/f,fit.w/f,fit.h/f);
+    const big=document.createElement('canvas'),bc=big.getContext('2d');big.width=SW;big.height=SH;
+    bc.imageSmoothingEnabled=true;bc.imageSmoothingQuality='high';bc.drawImage(sm,0,0,SW,SH);
+    return {c:big,reach};
+  });
+}
+addEventListener('resize',()=>{layout();resetMask()});
+
+/* ---------- light mask: how uncovered each part of the screen is ---------- */
+const MW=40;let MH=40,mask=new Float32Array(MW*MH);
+const mc=document.createElement('canvas'),mx=mc.getContext('2d');
+function resetMask(){MH=Math.max(8,Math.round(MW*(innerHeight/innerWidth)));mask=new Float32Array(MW*MH);mc.width=MW;mc.height=MH}
+
+/* ---------- gaze (0..1 screen coordinates) ---------- */
+let mode=null;          // 'cam' | 'ptr'
+let gx=.5,gy=.5,pgx=.5,pgy=.5,motion=0,present=false;
+let eyeJolt=0;          // quick eye flicks the coarse point can't show
+
+function step(dt){
+  const sp=Math.hypot(gx-pgx,(gy-pgy)*SH/SW)/Math.max(dt,1e-3);pgx=gx;pgy=gy;
+  motion+=(clamp(sp/1.1+eyeJolt)-motion)*clamp(dt*8);eyeJolt*=Math.pow(.02,dt);
+  const short=Math.min(SW,SH),cw=SW/MW,ch=SH/MH;
+  const still=present?1-motion:1;
+  const dec=dt*(T.decay+T.decayStill*still);
+  for(let j=0;j<MH;j++)for(let i=0;i<MW;i++){
+    const k=j*MW+i;
+    const d=Math.hypot((i+.5)*cw-gx*SW,(j+.5)*ch-gy*SH)/short;
+    let v=mask[k]-dec;
+    if(present){
+      v+=Math.exp(-(((d-T.ring)/T.ringW)**2))*motion*T.reveal*dt;
+      v-=Math.exp(-((d/(T.ring*.55))**2))*T.fovEat*dt;
+    }
+    mask[k]=clamp(v);
+  }
+}
+
+let veil=1;   // whole screen goes dark when no one is there (covering the camera doesn't help)
+function render(dt){
+  veil+=((present?0:1)-veil)*clamp(dt*(present?2.5:1.5));
+  vx.setTransform(dpr,0,0,dpr,0,0);
+  vx.globalCompositeOperation='source-over';vx.fillStyle='#000';vx.fillRect(0,0,SW,SH);
+  vx.drawImage(src,fit.x,fit.y,fit.w,fit.h);
+  const r=Math.min(SW,SH)*(mode==='cam'?T.holeCam:T.holePtr),px=gx*SW,py=gy*SH;
+  // blur that thickens toward the gaze
+  for(const b of blurs){
+    const rr=r*b.reach;
+    tx.globalCompositeOperation='source-over';tx.clearRect(0,0,SW,SH);tx.drawImage(b.c,0,0);
+    const m=tx.createRadialGradient(px,py,0,px,py,rr);
+    m.addColorStop(0,'rgba(0,0,0,1)');m.addColorStop(.55,'rgba(0,0,0,1)');m.addColorStop(1,'rgba(0,0,0,0)');
+    tx.globalCompositeOperation='destination-in';tx.fillStyle=m;tx.fillRect(0,0,SW,SH);
+    vx.drawImage(tmp,0,0,SW,SH);
+  }
+  // the big dark circle that sits wherever the eyes go
+  const g=vx.createRadialGradient(px,py,0,px,py,r);
+  g.addColorStop(0,'rgba(0,0,0,1)');g.addColorStop(T.core,'rgba(0,0,0,1)');
+  g.addColorStop(T.core+(1-T.core)*.5,'rgba(0,0,0,.55)');g.addColorStop(1,'rgba(0,0,0,0)');
+  vx.fillStyle=g;vx.fillRect(px-r,py-r,2*r,2*r);
+  if(veil>.003){vx.fillStyle=`rgba(0,0,0,${veil})`;vx.fillRect(0,0,SW,SH)}
+  if(DEBUG&&present){vx.strokeStyle='rgba(255,80,80,.8)';vx.lineWidth=1.5;vx.beginPath();vx.arc(px,py,6,0,7);vx.stroke()}
+}
+
+/* ---------- camera: face → gaze point ---------- */
+let landmarker=null,lastVT=-1,base=null,calib=[],prevEyes=null;
+const bs=(c,n)=>{const x=c.find(o=>o.categoryName===n);return x?x.score:0};
+function readFace(res){
+  const lm=res.faceLandmarks&&res.faceLandmarks[0];
+  if(!lm){present=false;if(DEBUG)dbgTxt.textContent='얼굴 없음';return}
+  const L=lm[234],R=lm[454],N=lm[1],eL=lm[33],eR=lm[263],M=lm[13];
+  const yaw=(N.x-(L.x+R.x)/2)/Math.max(.01,Math.abs(R.x-L.x));
+  const eyeY=(eL.y+eR.y)/2,pitch=(N.y-eyeY)/Math.max(.01,M.y-eyeY);
+  const c=(res.faceBlendshapes&&res.faceBlendshapes[0]&&res.faceBlendshapes[0].categories)||[];
+  // + = toward the viewer's right / down
+  const ex=((bs(c,'eyeLookOutRight')+bs(c,'eyeLookInLeft'))-(bs(c,'eyeLookOutLeft')+bs(c,'eyeLookInRight')))/2;
+  const ey=((bs(c,'eyeLookDownLeft')+bs(c,'eyeLookDownRight'))-(bs(c,'eyeLookUpLeft')+bs(c,'eyeLookUpRight')))/2;
+  const blink=(bs(c,'eyeBlinkLeft')+bs(c,'eyeBlinkRight'))/2;
+  const now=[yaw,pitch,ex,ey,blink];
+  if(!base){calib.push(now);present=false;
+    if(DEBUG)dbgTxt.textContent=`기준 잡는 중 ${calib.length}/25`;
+    if(calib.length<25)return;
+    base=now.map((_,i)=>calib.reduce((a,v)=>a+v[i],0)/calib.length);statusEl.textContent='';}
+  if(blink-base[4]>.35){present=false;return}   // eyes closed: nothing is seen
+  present=true;
+  const tx=clamp(.5-(yaw-base[0])*1.8+(ex-base[2])*1.4,.02,.98);
+  const ty=clamp(.5+(pitch-base[1])*1.6+(ey-base[3])*1.6,.02,.98);
+  gx+=(tx-gx)*.35;gy+=(ty-gy)*.35;
+  if(prevEyes){eyeJolt=Math.max(eyeJolt,clamp((Math.abs(ex-prevEyes[0])+Math.abs(ey-prevEyes[1]))*6))}
+  prevEyes=[ex,ey];
+  if(DEBUG)dbgTxt.textContent=`시선 ${gx.toFixed(2)}, ${gy.toFixed(2)}\n움직임 ${motion.toFixed(2)}`;
+}
+
+async function startCam(){
+  gateMsg.textContent='카메라를 여는 중…';
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});
+    video.srcObject=stream;await video.play();
+  }catch(e){
+    let framed=false;try{framed=window.self!==window.top}catch(_){framed=true}
+    gateMsg.innerHTML=framed?'미리보기 화면 안에서는 카메라가 막혀 있어요.':'카메라를 열 수 없었어요. 카카오톡이라면 오른쪽 위 ⋮ 메뉴에서 <b>다른 브라우저로 열기</b>를 눌러 주세요.';
+    document.getElementById('altWrap').hidden=false;return;
+  }
+  const PKG='@mediapipe/tasks-vision@0.10.14';
+  const MODEL='https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+  let step='라이브러리',err=null;
+  for(const b of [`https://cdn.jsdelivr.net/npm/${PKG}`,`https://unpkg.com/${PKG}`]){
+    try{
+      step='라이브러리';gateMsg.textContent='눈을 알아보는 도구 불러오는 중… (1/3)';
+      const {FaceLandmarker,FilesetResolver}=await import(`${b}/vision_bundle.mjs`);
+      step='wasm';gateMsg.textContent='눈을 알아보는 도구 불러오는 중… (2/3)';
+      const fs=await FilesetResolver.forVisionTasks(`${b}/wasm`);
+      step='모델';gateMsg.textContent='눈을 알아보는 도구 불러오는 중… (3/3)';
+      const opt=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numFaces:1,outputFaceBlendshapes:true});
+      try{landmarker=await FaceLandmarker.createFromOptions(fs,opt('GPU'))}catch(e){landmarker=await FaceLandmarker.createFromOptions(fs,opt('CPU'))}
+      break;
+    }catch(e){err=e;landmarker=null}
+  }
+  if(!landmarker){gateMsg.textContent=`도구를 불러오지 못했어요 (${step} 단계: ${String(err&&err.message||err).slice(0,140)})`;document.getElementById('altWrap').hidden=false;return}
+  mode='cam';begin('화면 가운데를 잠깐 바라봐 주세요');
+}
+
+function begin(msg){
+  gate.classList.add('off');statusEl.textContent=msg;
+  setTimeout(()=>{if(statusEl.textContent===msg)statusEl.style.opacity=0},4000);
+}
+
+/* ---------- finger / mouse fallback ---------- */
+function startPointer(){mode='ptr';begin('손끝이 있는 곳이 시선이에요. 그 주변은 보이지 않아요.')}
+function ptr(e){if(mode!=='ptr')return;gx=e.clientX/SW;gy=e.clientY/SH;present=true}
+view.addEventListener('pointermove',ptr);
+view.addEventListener('pointerdown',ptr);
+view.addEventListener('pointerup',e=>{if(mode==='ptr'&&e.pointerType!=='mouse')present=false});
+view.addEventListener('pointerleave',()=>{if(mode==='ptr')present=false});
+view.addEventListener('contextmenu',e=>e.preventDefault());
+
+/* ---------- loop ---------- */
+let last=performance.now();
+function tick(now){
+  const dt=Math.min(.05,(now-last)/1000);last=now;
+  if(mode==='cam'&&landmarker&&video.readyState>=2&&video.currentTime!==lastVT){
+    lastVT=video.currentTime;
+    try{readFace(landmarker.detectForVideo(video,now))}catch(e){present=false}
+  }
+  if(document.visibilityState!=='visible')present=false;
+  render(dt);
+  requestAnimationFrame(tick);
+}
+
+/* ---------- debug (#debug in the address) ---------- */
+if(DEBUG){
+  document.getElementById('devpanel').hidden=false;
+  document.getElementById('altWrap').hidden=false;
+  document.getElementById('file').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;const u=URL.createObjectURL(f);useImage(await loadImg(u));layout();URL.revokeObjectURL(u)});
+  document.getElementById('recal').addEventListener('click',()=>{base=null;calib=[];prevEyes=null});
+}else{video.style.cssText='position:fixed;left:0;top:0;width:64px;height:48px;opacity:.01;pointer-events:none';document.body.appendChild(video)}
+
+document.getElementById('open').addEventListener('click',startCam);
+document.getElementById('pointerMode').addEventListener('click',startPointer);
+await initPicture();
+layout();resetMask();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
